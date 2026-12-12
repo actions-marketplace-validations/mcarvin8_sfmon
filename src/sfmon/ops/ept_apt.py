@@ -36,16 +36,13 @@ Use Cases:
     - Monitoring EPT deviation trends
 """
 
-from collections import defaultdict
 import csv
 import io
-
-import requests
+from collections import defaultdict
 
 from ..logger import logger
-from ..constants import REQUESTS_TIMEOUT_SECONDS
-from .gauges import ept_metric, apt_metric
-from ..query import query_records_all
+from ..query import get_event_log_file, query_records_all
+from .gauges import apt_metric, ept_metric
 
 
 def get_salesforce_ept_and_apt(sf):
@@ -87,11 +84,11 @@ def fetch_latest_lightning_pageview_log(sf):
         dict: A single EventLogFile record, or None if not found.
     """
     query = """
-        SELECT EventType, LogDate, Id 
-        FROM EventLogFile 
-        WHERE Interval='Hourly' 
-          AND EventType = 'LightningPageView' 
-        ORDER BY LogDate DESC 
+        SELECT EventType, LogDate, Id
+        FROM EventLogFile
+        WHERE Interval='Hourly'
+          AND EventType = 'LightningPageView'
+        ORDER BY LogDate DESC
         LIMIT 1
     """
     result = query_records_all(sf, query)
@@ -109,12 +106,7 @@ def download_log_file(sf, log_id):
     Returns:
         str: The raw CSV log data as a string, or None if the request failed.
     """
-    url = sf.base_url + f"/sobjects/EventLogFile/{log_id}/LogFile"
-    response = requests.get(
-        url,
-        headers={"Authorization": f"Bearer {sf.session_id}"},
-        timeout=REQUESTS_TIMEOUT_SECONDS,
-    )
+    response = get_event_log_file(sf, log_id)
     if response.status_code == 200:
         return response.text
     return None
@@ -168,7 +160,7 @@ def report_apt_metrics(page_time_data):
     for page, data in page_time_data.items():
         if data["count"] > 0:
             avg_time = data["total_time"] / data["count"]
-            apt_metric.labels(Page_name=page).set(avg_time)
+            apt_metric.labels(page_name=page).set(avg_time)
 
 
 def report_ept_metrics(ept_rows):
@@ -180,20 +172,18 @@ def report_ept_metrics(ept_rows):
     """
     for row in ept_rows:
         ept_value = (
-            float(row["EFFECTIVE_PAGE_TIME"]) / 1000
-            if row.get("EFFECTIVE_PAGE_TIME")
-            else 0
+            float(row["EFFECTIVE_PAGE_TIME"]) / 1000 if row.get("EFFECTIVE_PAGE_TIME") else 0
         )
         ept_metric.labels(
-            EFFECTIVE_PAGE_TIME_DEVIATION_REASON=row.get(
+            effective_page_time_deviation_reason=row.get(
                 "EFFECTIVE_PAGE_TIME_DEVIATION_REASON", ""
             ),
-            EFFECTIVE_PAGE_TIME_DEVIATION_ERROR_TYPE=row.get(
+            effective_page_time_deviation_error_type=row.get(
                 "EFFECTIVE_PAGE_TIME_DEVIATION_ERROR_TYPE", ""
             ),
-            PREVPAGE_ENTITY_TYPE=row.get("PREVPAGE_ENTITY_TYPE", ""),
-            PREVPAGE_APP_NAME=row.get("PREVPAGE_APP_NAME", ""),
-            PAGE_ENTITY_TYPE=row.get("PAGE_ENTITY_TYPE", ""),
-            PAGE_APP_NAME=row.get("PAGE_APP_NAME", ""),
-            BROWSER_NAME=row.get("BROWSER_NAME", ""),
+            prevpage_entity_type=row.get("PREVPAGE_ENTITY_TYPE", ""),
+            prevpage_app_name=row.get("PREVPAGE_APP_NAME", ""),
+            page_entity_type=row.get("PAGE_ENTITY_TYPE", ""),
+            page_app_name=row.get("PAGE_APP_NAME", ""),
+            browser_name=row.get("BROWSER_NAME", ""),
         ).set(ept_value)

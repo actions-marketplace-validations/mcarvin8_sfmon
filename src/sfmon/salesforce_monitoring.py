@@ -76,77 +76,78 @@ import argparse
 import os
 import sys
 
-from prometheus_client import generate_latest, start_http_server
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.executors.pool import ThreadPoolExecutor
+from prometheus_client import generate_latest, start_http_server
+from simple_salesforce.exceptions import SalesforceExpiredSession
 
-# Shared modules from root
-from .logger import logger
-from . import orgs
-from .org_gauge import set_current_org
-from .connection_sf import get_salesforce_connection_url
-
-# Always-on baseline functions (core package)
-from .core import (
-    monitor_salesforce_limits,
-    get_salesforce_licenses,
-    get_salesforce_instance,
-)
-
-# Operations monitoring functions (ops package)
-from .ops import (
-    monitor_apex_flex_queue,
-    async_apex_job_status,
-    monitor_apex_execution_time,
-    expose_apex_exception_metrics,
-    concurrent_apex_errors,
-    expose_concurrent_long_running_apex_errors,
-    async_apex_execution_summary,
-    daily_analyse_bulk_api,
-    hourly_analyse_bulk_api,
-    get_salesforce_ept_and_apt,
-)
+from . import custom_metrics, orgs, self_metrics
 
 # Audit and compliance functions (audit package)
 from .audit import (
-    hourly_observe_user_querying_large_records,
     expose_suspicious_records,
-    monitor_org_wide_sharing_settings,
-    monitor_forbidden_profile_assignments,
-    get_deployment_status,
-    monitor_login_events,
     geolocation,
+    get_deployment_status,
+    hourly_observe_user_querying_large_records,
     hourly_report_export_records,
+    monitor_forbidden_profile_assignments,
+    monitor_login_events,
+    monitor_org_wide_sharing_settings,
 )
+
+# Always-on baseline functions (core package)
+from .core import (
+    get_salesforce_instance,
+    get_salesforce_licenses,
+    monitor_salesforce_limits,
+)
+
+# Shared modules from root
+from .logger import logger
+
+# Operations monitoring functions (ops package)
+from .ops import (
+    async_apex_execution_summary,
+    async_apex_job_status,
+    concurrent_apex_errors,
+    daily_analyse_bulk_api,
+    expose_apex_exception_metrics,
+    expose_concurrent_long_running_apex_errors,
+    get_salesforce_ept_and_apt,
+    hourly_analyse_bulk_api,
+    monitor_apex_execution_time,
+    monitor_apex_flex_queue,
+)
+from .org_gauge import gauge_transaction, set_current_org
 
 # Tech debt monitoring functions (tech_debt package)
 from .tech_debt import (
     apex_classes_api_version,
     apex_triggers_api_version,
-    workflow_rules_monitoring,
     apex_used_limits_monitoring,
-    unassigned_permission_sets,
-    perm_sets_limited_users,
+    dashboards_with_inactive_users,
+    dormant_portal_users,
+    dormant_salesforce_users,
     monitor_minimal_perm_sets,
+    monitor_pmd_code_smells,
+    perm_sets_limited_users,
     profile_assignment_under5,
     profile_no_active_users,
-    security_health_check,
-    salesforce_health_risks,
-    dormant_salesforce_users,
-    dormant_portal_users,
-    total_queues_per_object,
+    public_groups_with_no_members,
     queues_with_no_members,
     queues_with_zero_open_cases,
-    public_groups_with_no_members,
-    dashboards_with_inactive_users,
+    salesforce_health_risks,
     scheduled_apex_jobs_monitoring,
-    monitor_pmd_code_smells,
+    security_health_check,
+    total_queues_per_object,
+    unassigned_permission_sets,
+    workflow_rules_monitoring,
 )
 
-
-# Global connection store - one Salesforce connection per org name, allows
-# re-authentication to update connections in place.
+# Orgs connected at startup. The live connection objects are kept in
+# orgs.py's registry (see orgs.get_connection / orgs.reconnect), which
+# scheduled jobs read on every run so a re-authenticated session is used.
 sf_connections = {}
 
 # Always-on jobs: run regardless of preset/opt-in mode; can only be disabled
@@ -407,25 +408,6 @@ SCHEDULED_JOBS = [
 ]
 
 
-def reauthenticate_connections():
-    """
-    Re-authenticate to every configured Salesforce org.
-    Refreshes each org's authentication token independently; a failure on one
-    org is logged and does not prevent the others from refreshing.
-    """
-    global sf_connections
-    logger.info("Starting re-authentication to Salesforce orgs...")
-    for org_name in orgs.get_org_names():
-        try:
-            sf_connections[org_name] = get_salesforce_connection_url(
-                url=orgs.resolve_auth_url(org_name)
-            )
-            logger.info("Successfully re-authenticated to org '%s'.", org_name)
-        except Exception as e:
-            logger.error("Failed to re-authenticate to org '%s': %s", org_name, e)
-    logger.info("Re-authentication complete")
-
-
 def get_schedule_config(job_id, default_schedule, org_name=None):
     """
     Get schedule for an opt-in job. Returns None if job is not listed when opt-in mode is active.
@@ -444,26 +426,65 @@ def get_always_on_config(job_id, default_schedule, org_name=None):
     return get_always_on_schedule(job_id, default_schedule, org_name=org_name)
 
 
-def _run_job(org_name, sf, func, job_name):
+def _run_job(org_name, sf, func, job_name, job_id):
     """Run a single org's job, isolating failures so one org never blocks others.
 
-    Returns True on success, False if the job raised (already logged).
+    Records the run in the sfmon_job_* self-monitoring metrics. Returns True
+    on success, False if the job raised or any of its queries failed (both
+    already logged).
     """
     set_current_org(org_name)
-    try:
-        func(sf)
-        return True
-    except Exception as e:
+    started = self_metrics.start_job_run()
+    success = _call_job(org_name, sf, func, job_name)
+    query_errors = self_metrics.query_error_count()
+    if success and query_errors:
         logger.error(
-            "Job '%s' failed for org '%s': %s", job_name, org_name, e
+            "Job '%s' for org '%s' finished with %d failed queries",
+            job_name,
+            org_name,
+            query_errors,
         )
+        success = False
+    try:
+        self_metrics.record_job_result(job_id, started, success)
+    except Exception as e:
+        # Self-monitoring must never take down a job or the scheduler.
+        logger.error("Failed to record metrics for job '%s': %s", job_name, e)
+    return success
+
+
+def _call_job(org_name, sf, func, job_name):
+    """Call the collector, logging instead of raising. Returns False if it raised.
+
+    The collector's gauge writes are staged and applied together when it
+    returns, so a scrape mid-run never sees its series half cleared.
+    """
+    try:
+        with gauge_transaction():
+            func(sf)
+        return True
+    except SalesforceExpiredSession as e:
+        # Raised by calls that bypass query.py's retry (e.g. sf.limits()).
+        # Refresh the session so the next run of every job for this org works.
+        logger.error("Job '%s' failed for org '%s': session expired: %s", job_name, org_name, e)
+        try:
+            orgs.reconnect(org_name, stale=sf)
+        except Exception as reconnect_e:
+            logger.error("Failed to re-authenticate to org '%s': %s", org_name, reconnect_e)
+        return False
+    except Exception as e:
+        logger.error("Job '%s' failed for org '%s': %s", job_name, org_name, e)
         return False
 
 
-def _add_job_with_schedule(scheduler, org_name, sf, job_id, schedule, func, job_name):
-    """Add a job to the scheduler with the given schedule, scoped to one org."""
+def _add_job_with_schedule(scheduler, org_name, job_id, schedule, func, job_name):
+    """Add a job to the scheduler with the given schedule, scoped to one org.
+
+    The org's connection is looked up when the job fires, not captured here,
+    so runs after a re-authentication use the refreshed session.
+    """
     scheduler.add_job(
-        func=lambda: _run_job(org_name, sf, func, job_name),
+        func=lambda: _run_job(org_name, orgs.get_connection(org_name), func, job_name, job_id),
         trigger=CronTrigger(**schedule),
         id=f"{job_id}::{org_name}",
         name=f"{job_name} [{org_name}]",
@@ -536,6 +557,9 @@ def schedule_tasks(scheduler):
     Opt-in only (list under config.json schedules + mounted files; see docs/CONFIGURATION.md):
         - monitor_minimal_perm_sets — minimal-perm-sets.json
         - monitor_pmd_code_smells — pmd-report.xml and PMD_RULESET_PATH
+
+    Custom metrics (config.json "custom_metrics"; see docs/CUSTOM_METRICS.md):
+        - custom_<name> — each entry runs on its own schedule
     """
     # Job lists live at module level (ALWAYS_ON_JOBS / SCHEDULED_JOBS) so
     # run_once() (the --once CLI path) can share them without duplication.
@@ -543,19 +567,29 @@ def schedule_tasks(scheduler):
         for job_id, default_schedule, func, job_name in ALWAYS_ON_JOBS:
             schedule = get_always_on_config(job_id, default_schedule, org_name=org_name)
             if schedule:
-                _run_job(org_name, sf, func, job_name)
-                _add_job_with_schedule(
-                    scheduler, org_name, sf, job_id, schedule, func, job_name
-                )
+                _run_job(org_name, sf, func, job_name, job_id)
+                _add_job_with_schedule(scheduler, org_name, job_id, schedule, func, job_name)
 
     logger.info("Executing enabled tasks at startup (respecting config)...")
     for org_name, sf in sf_connections.items():
         for job_id, default_schedule, func, job_name in SCHEDULED_JOBS:
             schedule = get_schedule_config(job_id, default_schedule, org_name=org_name)
             if schedule:
-                _run_job(org_name, sf, func, job_name)  # initial run only for jobs enabled by config
+                _run_job(
+                    org_name, sf, func, job_name, job_id
+                )  # initial run only for jobs enabled by config
+                _add_job_with_schedule(scheduler, org_name, job_id, schedule, func, job_name)
+        for metric in custom_metrics.load_custom_metrics():
+            schedule = metric.schedule_for(org_name)
+            if schedule:
+                _run_job(org_name, sf, metric.collect, metric.job_name, metric.job_id)
                 _add_job_with_schedule(
-                    scheduler, org_name, sf, job_id, schedule, func, job_name
+                    scheduler,
+                    org_name,
+                    metric.job_id,
+                    schedule,
+                    metric.collect,
+                    metric.job_name,
                 )
     logger.info("Initial execution completed, all jobs scheduled with APScheduler")
 
@@ -574,16 +608,20 @@ def run_once(job_filter=None):
 
     Returns:
         0 if every run job succeeded, 1 if any job (or the initial org
-        connection step) failed, 2 if job_filter names an unknown job id.
+        connection step) failed, 2 if job_filter names an unknown job id
+        or the custom_metrics config is invalid.
     """
+    try:
+        custom = custom_metrics.load_custom_metrics()
+    except custom_metrics.CustomMetricConfigError as e:
+        logger.error("%s", e)
+        return 2
     all_jobs = ALWAYS_ON_JOBS + SCHEDULED_JOBS
     always_on_ids = {job_id for job_id, *_ in ALWAYS_ON_JOBS}
-    known_ids = {job_id for job_id, *_ in all_jobs}
+    known_ids = {job_id for job_id, *_ in all_jobs} | {m.job_id for m in custom}
 
     if job_filter and job_filter not in known_ids:
-        logger.error(
-            "Unknown job '%s'. Known jobs: %s", job_filter, ", ".join(sorted(known_ids))
-        )
+        logger.error("Unknown job '%s'. Known jobs: %s", job_filter, ", ".join(sorted(known_ids)))
         return 2
 
     connections = orgs.build_connections()
@@ -607,7 +645,17 @@ def run_once(job_filter=None):
                 )
                 if not get_config(job_id, default_schedule, org_name=org_name):
                     continue
-            if not _run_job(org_name, sf, func, job_name):
+            if not _run_job(org_name, sf, func, job_name, job_id):
+                had_failure = True
+        for metric in custom:
+            if job_filter:
+                # --job forces a run regardless of schedule, but a metric
+                # limited to other orgs is skipped (its objects may not exist).
+                if metric.job_id != job_filter or not metric.applies_to(org_name):
+                    continue
+            elif not metric.schedule_for(org_name):
+                continue
+            if not _run_job(org_name, sf, metric.collect, metric.job_name, metric.job_id):
                 had_failure = True
 
     sys.stdout.write(generate_latest().decode("utf-8"))
@@ -655,6 +703,13 @@ def main():
     if args.once:
         sys.exit(run_once(job_filter=args.job))
 
+    # Validate custom metrics before connecting so a config typo fails fast
+    try:
+        custom_metrics.load_custom_metrics()
+    except custom_metrics.CustomMetricConfigError as e:
+        logger.error("%s", e)
+        sys.exit(2)
+
     # Start Prometheus metrics server
     metrics_port = int(os.getenv("METRICS_PORT", 9001))
     start_http_server(metrics_port)
@@ -667,12 +722,8 @@ def main():
         )
     # Initialize APScheduler, sizing the worker pool to the fleet so every
     # org's jobs firing at the same cron tick don't queue up behind each other
-    max_workers = int(
-        os.getenv("SCHEDULER_MAX_WORKERS", min(len(sf_connections) * 2, 20))
-    )
-    scheduler = BlockingScheduler(
-        executors={"default": ThreadPoolExecutor(max_workers)}
-    )
+    max_workers = int(os.getenv("SCHEDULER_MAX_WORKERS", min(len(sf_connections) * 2, 20)))
+    scheduler = BlockingScheduler(executors={"default": ThreadPoolExecutor(max_workers)})
     # Schedule all tasks
     schedule_tasks(scheduler)
     try:

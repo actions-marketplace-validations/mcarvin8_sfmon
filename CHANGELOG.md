@@ -1,5 +1,49 @@
 # Changelog
 
+## [4.1.0](https://github.com/mcarvin8/sfmon/compare/v4.0.0...v4.1.0) (2026-11-03)
+
+
+### Features
+
+* add config-defined custom SOQL metrics ([#84](https://github.com/mcarvin8/sfmon/issues/84)) ([38456c2](https://github.com/mcarvin8/sfmon/commit/38456c2f2c1bddb6c985681e0f1217df5de6100d))
+
+
+### Bug Fixes
+
+* apply each job's gauge updates atomically ([#86](https://github.com/mcarvin8/sfmon/issues/86)) ([86e4c09](https://github.com/mcarvin8/sfmon/commit/86e4c0940f25fd84ae03986f6bd8de4847a1aa12))
+
+## [4.0.0](https://github.com/mcarvin8/sfmon/compare/v3.17.0...v4.0.0) (2026-11-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* every metric name changes, and labels ApexClassId, profileId, profileName, Page_name and the EPT labels are renamed. Update dashboards and alerts using docs/METRICS_MIGRATION.md, or load prometheus/sfmon-v3-compat.rules.yml to keep v3 queries working.
+
+### Features
+
+* rename all metrics to an sfmon_ prefix with snake_case labels ([#81](https://github.com/mcarvin8/sfmon/issues/81)) ([9038fd8](https://github.com/mcarvin8/sfmon/commit/9038fd8382314866d2725e10a71185345d027741))
+
+## [3.17.0](https://github.com/mcarvin8/sfmon/compare/v3.16.4...v3.17.0) (2026-11-03)
+
+
+### Features
+
+* add sfmon_job_* self-monitoring metrics ([#80](https://github.com/mcarvin8/sfmon/issues/80)) ([2024a80](https://github.com/mcarvin8/sfmon/commit/2024a80ccecd788add82f9765b20f1acc9f43356))
+
+
+### Bug Fixes
+
+* **deps:** bound dependency versions ([#79](https://github.com/mcarvin8/sfmon/issues/79)) ([809bfed](https://github.com/mcarvin8/sfmon/commit/809bfedb4aa83e0e80147741e3f2d095af793690))
+* **pyproject:** use SPDX license expression ([#76](https://github.com/mcarvin8/sfmon/issues/76)) ([8df7826](https://github.com/mcarvin8/sfmon/commit/8df782682cf9734933c98258899275a23634302f))
+* re-authenticate expired Salesforce sessions ([#78](https://github.com/mcarvin8/sfmon/issues/78)) ([62b86b6](https://github.com/mcarvin8/sfmon/commit/62b86b66927bf91d0a6001a37e8d1458de1e489b))
+
+## [3.16.4](https://github.com/mcarvin8/sfmon/compare/v3.16.3...v3.16.4) (2026-11-03)
+
+
+### Bug Fixes
+
+* **pyproject:** add more python classifiers ([2cbbbe6](https://github.com/mcarvin8/sfmon/commit/2cbbbe61dcdbc465c51fdd3749ca895bbd90c331))
+
 ## [3.16.3](https://github.com/mcarvin8/sfmon/compare/v3.16.2...v3.16.3) (2026-10-05)
 
 

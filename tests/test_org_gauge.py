@@ -128,12 +128,37 @@ class TestOrgAwareGaugeInc:
 
 
 class TestOrgAwareGaugeClear:
-    def test_clear_removes_all_values(self):
+    def test_clear_removes_current_orgs_values(self):
         gauge = make_gauge("g_clr_1", "doc", ["foo"])
         with patch.dict(os.environ, {"ORG_NAME": "org1"}):
             gauge.labels(foo="x").set(1)
             gauge.labels(foo="y").set(2)
+            gauge.clear()
+        assert gauge._values == {}
+
+    def test_clear_leaves_other_orgs_values(self):
+        from sfmon.org_gauge import set_current_org
+
+        gauge = make_gauge("g_clr_2", "doc", ["foo"])
+        set_current_org("prod")
+        gauge.labels(foo="x").set(1)
+        set_current_org("uat")
+        gauge.labels(foo="x").set(2)
         gauge.clear()
+        assert [dict(k)["org"] for k in gauge._values] == ["prod"]
+
+    def test_clear_with_explicit_org(self):
+        gauge = make_gauge("g_clr_3", "doc", ["foo"])
+        gauge.labels(foo="x", org="prod").set(1)
+        gauge.labels(foo="x", org="uat").set(2)
+        gauge.clear(org="uat")
+        assert [dict(k)["org"] for k in gauge._values] == ["prod"]
+
+    def test_clear_all_removes_every_org(self):
+        gauge = make_gauge("g_clr_4", "doc", ["foo"])
+        gauge.labels(foo="x", org="prod").set(1)
+        gauge.labels(foo="x", org="uat").set(2)
+        gauge.clear_all()
         assert gauge._values == {}
 
 
@@ -182,8 +207,9 @@ class TestOrgAwareGaugeContextVar:
 
 class TestBuildMetricReaders:
     def test_only_prometheus_reader_when_otlp_unset(self):
-        from sfmon.org_gauge import _build_metric_readers
         from opentelemetry.exporter.prometheus import PrometheusMetricReader
+
+        from sfmon.org_gauge import _build_metric_readers
 
         env = {k: v for k, v in os.environ.items() if k != "OTEL_EXPORTER_OTLP_ENDPOINT"}
         with patch.dict(os.environ, env, clear=True):
@@ -194,8 +220,12 @@ class TestBuildMetricReaders:
     def test_adds_otlp_reader_when_endpoint_set(self):
         from sfmon.org_gauge import _build_metric_readers
 
-        with patch.dict(os.environ, {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4318"}), \
-             patch("opentelemetry.exporter.otlp.proto.http.metric_exporter.OTLPMetricExporter") as mock_exporter:
+        with (
+            patch.dict(os.environ, {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4318"}),
+            patch(
+                "opentelemetry.exporter.otlp.proto.http.metric_exporter.OTLPMetricExporter"
+            ) as mock_exporter,
+        ):
             readers = _build_metric_readers()
         try:
             assert len(readers) == 2
@@ -220,6 +250,114 @@ class TestOrgAwareGaugePrometheusExport:
         gauge = make_gauge("g_export_2", "A test gauge", ["foo"])
         with patch.dict(os.environ, {"ORG_NAME": "export-org"}):
             gauge.labels(foo="bar").set(1)
-        gauge.clear()
+            gauge.clear()
         output = prometheus_client.generate_latest(prometheus_client.REGISTRY).decode()
         assert "g_export_2" not in output
+
+
+class TestReplaceOrg:
+    def test_replaces_only_that_orgs_series(self):
+        gauge = make_gauge("g_replace_1", "doc", ["foo"])
+        gauge.labels(foo="a", org="prod").set(1)
+        gauge.labels(foo="b", org="prod").set(2)
+        gauge.labels(foo="a", org="uat").set(3)
+        gauge.replace_org([({"foo": "c"}, 4)], org="prod")
+        values = {tuple(sorted(dict(k).items())): v for k, v in gauge._values.items()}
+        assert values == {
+            (("foo", "c"), ("org", "prod")): 4.0,
+            (("foo", "a"), ("org", "uat")): 3.0,
+        }
+
+    def test_defaults_to_current_org_and_empty_clears(self):
+        from sfmon.org_gauge import set_current_org
+
+        gauge = make_gauge("g_replace_2", "doc")
+        set_current_org("prod")
+        gauge.set(5)
+        gauge.replace_org([])
+        assert gauge._values == {}
+
+
+def _series(gauge):
+    """{(org, foo): value} from what a scrape would see right now."""
+    return {(o.attributes["org"], o.attributes.get("foo")): o.value for o in gauge._collect(None)}
+
+
+class TestGaugeTransaction:
+    def test_scrape_sees_old_series_until_run_ends(self):
+        from sfmon.org_gauge import gauge_transaction
+
+        gauge = make_gauge("g_tx_1", "doc", ["foo"])
+        gauge.labels(foo="old", org="prod").set(1)
+        with gauge_transaction():
+            gauge.clear(org="prod")
+            assert _series(gauge) == {("prod", "old"): 1.0}
+            gauge.labels(foo="new", org="prod").set(2)
+            assert _series(gauge) == {("prod", "old"): 1.0}
+        assert _series(gauge) == {("prod", "new"): 2.0}
+
+    def test_other_orgs_untouched(self):
+        from sfmon.org_gauge import gauge_transaction
+
+        gauge = make_gauge("g_tx_2", "doc", ["foo"])
+        gauge.labels(foo="a", org="uat").set(5)
+        with gauge_transaction():
+            gauge.clear(org="prod")
+            gauge.labels(foo="a", org="prod").set(1)
+        assert _series(gauge) == {("prod", "a"): 1.0, ("uat", "a"): 5.0}
+
+    def test_inc_reads_live_value_unless_cleared(self):
+        from sfmon.org_gauge import gauge_transaction
+
+        kept = make_gauge("g_tx_3", "doc", ["foo"])
+        cleared = make_gauge("g_tx_4", "doc", ["foo"])
+        for gauge in (kept, cleared):
+            gauge.labels(foo="a", org="prod").set(10)
+        with gauge_transaction():
+            kept.labels(foo="a", org="prod").inc()
+            kept.labels(foo="a", org="prod").inc(2)
+            cleared.clear(org="prod")
+            cleared.labels(foo="a", org="prod").inc()
+        assert _series(kept) == {("prod", "a"): 13.0}
+        assert _series(cleared) == {("prod", "a"): 1.0}
+
+    def test_clear_after_set_in_same_run_drops_staged_values(self):
+        from sfmon.org_gauge import gauge_transaction
+
+        gauge = make_gauge("g_tx_5", "doc", ["foo"])
+        with gauge_transaction():
+            gauge.labels(foo="a", org="prod").set(1)
+            gauge.labels(foo="a", org="uat").set(2)
+            gauge.clear(org="prod")
+        assert _series(gauge) == {("uat", "a"): 2.0}
+
+    def test_replace_org_is_staged(self):
+        from sfmon.org_gauge import gauge_transaction
+
+        gauge = make_gauge("g_tx_6", "doc", ["foo"])
+        gauge.labels(foo="old", org="prod").set(1)
+        with gauge_transaction():
+            gauge.replace_org([({"foo": "new"}, 2)], org="prod")
+            assert _series(gauge) == {("prod", "old"): 1.0}
+        assert _series(gauge) == {("prod", "new"): 2.0}
+
+    def test_changes_applied_when_run_raises(self):
+        import pytest
+
+        from sfmon.org_gauge import gauge_transaction
+
+        gauge = make_gauge("g_tx_7", "doc", ["foo"])
+        with pytest.raises(RuntimeError), gauge_transaction():
+            gauge.labels(foo="a", org="prod").set(1)
+            raise RuntimeError("boom")
+        assert _series(gauge) == {("prod", "a"): 1.0}
+
+    def test_nested_transaction_joins_outer(self):
+        from sfmon.org_gauge import gauge_transaction
+
+        gauge = make_gauge("g_tx_8", "doc", ["foo"])
+        with gauge_transaction():
+            with gauge_transaction():
+                gauge.labels(foo="a", org="prod").set(1)
+            assert _series(gauge) == {}
+        assert _series(gauge) == {("prod", "a"): 1.0}

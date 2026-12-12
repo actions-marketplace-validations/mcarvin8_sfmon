@@ -45,6 +45,10 @@ Fleet Mode (multiple orgs from one container):
     "schedules" block (explicit per-org entry wins). Omitting "orgs" keeps
     legacy single-org behavior, driven by SALESFORCE_AUTH_URL/ORG_NAME.
 
+Custom Metrics:
+    A "custom_metrics" array adds SOQL-backed gauges (sfmon_custom_<name>)
+    without code changes. See custom_metrics.py and docs/CUSTOM_METRICS.md.
+
 Preset Structure (alternative to a full schedules block):
     {
         "preset": "ops"
@@ -64,6 +68,7 @@ Preset Structure (alternative to a full schedules block):
 import json
 import os
 import re
+
 from .logger import logger
 
 # Default config file path
@@ -148,6 +153,7 @@ def load_config(force_reload=False):
         "preset": None,
         "orgs": [],
         "org_overrides": {},
+        "custom_metrics": [],
     }
 
     if not os.path.exists(config_file_path):
@@ -160,7 +166,7 @@ def load_config(force_reload=False):
         return _cached_config
 
     try:
-        with open(config_file_path, "r", encoding="utf-8") as f:
+        with open(config_file_path, encoding="utf-8") as f:
             config = json.load(f)
 
         # Validate and merge with defaults
@@ -171,6 +177,8 @@ def load_config(force_reload=False):
         result["preset"] = None
         result["orgs"] = config.get("orgs", [])
         result["org_overrides"] = config.get("org_overrides", {})
+        # Validated by custom_metrics.load_custom_metrics(), not here.
+        result["custom_metrics"] = config.get("custom_metrics", [])
 
         # Expand preset if specified, merging with any explicit schedules (explicit wins)
         preset_name = config.get("preset", "").strip().lower()
@@ -273,7 +281,7 @@ def _parse_five_part_cron(schedule_str):
         return None
     result = {}
     keys = ("minute", "hour", "day", "month", "day_of_week")
-    for key, value in zip(keys, parts):
+    for key, value in zip(keys, parts, strict=False):
         if value != "*":
             result[key] = value
     return result if result else None
@@ -337,9 +345,7 @@ def _effective_schedules(config, org_name=None):
     schedules = config.get("schedules", {})
     if org_name is None:
         return schedules
-    org_schedules = config.get("org_overrides", {}).get(org_name, {}).get(
-        "schedules", {}
-    )
+    org_schedules = config.get("org_overrides", {}).get(org_name, {}).get("schedules", {})
     if not org_schedules:
         return schedules
     return {**schedules, **org_schedules}
@@ -383,9 +389,7 @@ def get_schedule_from_config(job_id, default_schedule, org_name=None):
 
     if config_schedule is None:
         # Job not in config file - skip it (opt-in approach)
-        logger.debug(
-            "Job %s not defined in config file, skipping (opt-in mode)", job_id
-        )
+        logger.debug("Job %s not defined in config file, skipping (opt-in mode)", job_id)
         return None
 
     # Job is in config - parse the schedule

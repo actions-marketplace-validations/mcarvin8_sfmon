@@ -34,21 +34,20 @@ Use Cases:
 """
 
 import csv
-from datetime import datetime, timedelta, timezone
-from io import StringIO
 import os
-import requests
+from datetime import UTC, datetime, timedelta
+from io import StringIO
+
 import pandas as pd
 
 from ..logger import logger
-from ..constants import REQUESTS_TIMEOUT_SECONDS
+from ..query import get_event_log_file, query_records_all
 from .gauges import (
+    geolocation_gauge,
     login_failure_gauge,
     login_success_gauge,
-    geolocation_gauge,
     unique_login_attempts_gauge,
 )
-from ..query import query_records_all
 
 # Geolocation configuration
 GEOLOCATION_CHUNK_SIZE = int(os.getenv("GEOLOCATION_CHUNK_SIZE", 100))
@@ -91,12 +90,7 @@ def fetch_latest_login_log(sf):
 
     log_id = event_log_file[0]["Id"]
 
-    log_data_url = sf.base_url + f"/sobjects/EventLogFile/{log_id}/LogFile"
-    response = requests.get(
-        log_data_url,
-        headers={"Authorization": f"Bearer {sf.session_id}"},
-        timeout=REQUESTS_TIMEOUT_SECONDS,
-    )
+    response = get_event_log_file(sf, log_id)
     response.raise_for_status()
     return response.text if response.text else None
 
@@ -146,10 +140,10 @@ def geolocation(sf, chunk_size=None):
     )
     try:
         geolocation_gauge.clear()
-        end_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        start_time = (
-            datetime.now(timezone.utc) - timedelta(hours=GEOLOCATION_LOOKBACK_HOURS)
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        end_time = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        start_time = (datetime.now(UTC) - timedelta(hours=GEOLOCATION_LOOKBACK_HOURS)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
 
         query = f"SELECT UserId, LoginGeo.Latitude, LoginGeo.Longitude, Status, Browser FROM LoginHistory WHERE LoginTime >= {start_time} AND LoginTime <= {end_time}"
         user_location = query_records_all(sf, query)

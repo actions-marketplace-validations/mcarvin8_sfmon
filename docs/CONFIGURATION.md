@@ -2,7 +2,7 @@
 
 Optional JSON file that controls **which jobs run**, **when they run**, and some **user lists** for compliance-style metrics.
 
-This file drives the always-on daemon's schedule. For a one-shot run instead — `sfmon --once` (every enabled job, once) or `sfmon --once --job JOB_ID` (one job by id, run in-CI style) — see the [README](../README.md#one-shot-mode--run-from-a-ci-cron-job-instead-of-a-daemon). Job ids are the same ones used under `schedules` below and listed in [Default schedules (built-in)](#default-schedules-built-in).
+This file drives the always-on daemon's schedule. For a one-shot run instead — `sfmon --once` (every enabled job, once) or `sfmon --once --job JOB_ID` (one job by id, run in-CI style) — see [One-shot mode](ONE_SHOT.md). Job ids are the same ones used under `schedules` below and listed in [Default schedules (built-in)](#default-schedules-built-in).
 
 ## Location
 
@@ -49,6 +49,7 @@ CONFIG_FILE_PATH=/etc/sfmon/config.json sfmon
 | `integration_user_names` | array (optional) | Parsed from config but **not used** by current collectors—set **`INTEGRATION_USER_NAMES`** (env) for integration-user labeling; see [ENVIRONMENT.md](ENVIRONMENT.md). |
 | `orgs` | array (optional) | Fleet mode: list of org names to monitor from this one container. See [Fleet mode](#fleet-mode--multiple-orgs) below. Omit for single-org mode. |
 | `org_overrides` | object (optional) | Fleet mode: per-org `{"schedules": {...}}` merged over the fleet-wide `schedules` block. |
+| `custom_metrics` | array (optional) | Your own SOQL-backed gauges, each with its own schedule. See [CUSTOM_METRICS.md](CUSTOM_METRICS.md). |
 
 ---
 
@@ -192,7 +193,7 @@ Add these under `schedules` only after you mount or bake in the files from **[EN
 
 | Job ID | Suggested time | Summary |
 |--------|----------------|---------|
-| `monitor_minimal_perm_sets` | `hour=2,minute=20` | Minimal permission sets from `minimal-perm-sets.json` (refresh via CI: [GitHub](../.github/workflows/update-local-reports.yml) or [GitLab](../.gitlab/workflows/update-local-reports.yml); see [ENVIRONMENT.md](ENVIRONMENT.md#refreshing-reports-in-ci-github-or-gitlab)). |
+| `monitor_minimal_perm_sets` | `hour=2,minute=20` | Minimal permission sets from `minimal-perm-sets.json` (refresh via CI: [GitHub workflow](../.github/workflows/update-local-reports.yml); see [ENVIRONMENT.md](ENVIRONMENT.md#refreshing-reports-in-ci)). |
 | `monitor_pmd_code_smells` | `hour=3,minute=10` | PMD violations from `pmd-report.xml` and `PMD_RULESET_PATH`. |
 
 These jobs are **off** until you add them under `schedules`. That requires a **non-empty** `schedules` object (for example the full opt-in list from **`config.example.json`**, plus these entries). If you already use non-empty `schedules` for other reasons, append these two lines with your chosen cron strings.
@@ -318,4 +319,4 @@ See **`config.example.json`** in the repository for a large single-org opt-in ex
 
 For environment-based tuning (timeouts, thresholds, compliance env vars), see **[ENVIRONMENT.md](ENVIRONMENT.md)**.
 
-To refresh **PMD** and **minimal permission set** report files in CI, see **[ENVIRONMENT.md — Refreshing reports in CI](ENVIRONMENT.md#refreshing-reports-in-ci-github-or-gitlab)** (GitHub Actions and GitLab templates).
+To refresh **PMD** and **minimal permission set** report files in CI, see **[ENVIRONMENT.md — Refreshing reports in CI](ENVIRONMENT.md#refreshing-reports-in-ci)** (GitHub Actions template).
